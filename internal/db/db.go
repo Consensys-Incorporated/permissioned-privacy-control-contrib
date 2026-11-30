@@ -39,8 +39,9 @@ const (
 	dbRetryInterval = 2 * time.Second
 )
 
-// ErrAddressLinkRevoked is returned when an ETH address link was revoked by an administrator
-// and the user attempts to re-link it. Requires explicit admin action to un-revoke.
+// ErrAddressLinkRevoked is returned when the user attempts to re-link an ETH address whose
+// link was revoked other than by the user's own unlink (an administrator, or a legacy revoked
+// row of unknown origin). Requires explicit admin action to un-revoke (audit 5.2).
 var ErrAddressLinkRevoked = errors.New("ETH address link has been revoked by an administrator")
 
 // ErrNotFound is returned when the requested resource does not exist.
@@ -1467,7 +1468,9 @@ type EthAddressLink struct {
 // LinkEthAddress creates a new user-initiated link between an ETH address and a DID.
 // If the (did, eth_address) pair already exists and is not revoked, it refreshes the signature
 // and upgrades a system link to a user link.
-// If the (did, eth_address) pair exists but is revoked, it returns ErrAddressLinkRevoked.
+// If the same DID unlinked the address itself (revoked_by = 'user'), the link is re-activated.
+// If the pair was revoked any other way (an administrator, or a legacy row with no revoked_by),
+// it returns ErrAddressLinkRevoked: only an administrator can lift that revocation.
 func (d *DB) LinkEthAddress(ctx context.Context, did, ethAddress, signature, messageHash string) error {
 	query := `INSERT INTO eth_address_links (did, eth_address, signature, message_hash, link_type)
 	          VALUES ($1, $2, $3, $4, 'user')
@@ -1477,8 +1480,12 @@ func (d *DB) LinkEthAddress(ctx context.Context, did, ethAddress, signature, mes
 	          link_type = 'user',
 	          verified_at = CURRENT_TIMESTAMP,
 	          ens_name = NULL,
-	          ens_resolved_at = NULL
-	          WHERE eth_address_links.revoked = false`
+	          ens_resolved_at = NULL,
+	          revoked = false,
+	          revoked_at = NULL,
+	          revoked_by = NULL
+	          WHERE eth_address_links.revoked = false
+	             OR eth_address_links.revoked_by = 'user'`
 
 	result, err := d.conn.ExecContext(ctx, query, did, ethAddress, signature, messageHash)
 	if err != nil {
@@ -1490,7 +1497,7 @@ func (d *DB) LinkEthAddress(ctx context.Context, did, ethAddress, signature, mes
 		return fmt.Errorf("failed to check link result: %w", err)
 	}
 	if rowsAffected == 0 {
-		// The (did, eth_address) pair exists but is revoked.
+		// The (did, eth_address) pair exists and was revoked other than by the owner's unlink.
 		return ErrAddressLinkRevoked
 	}
 	return nil
@@ -1705,12 +1712,15 @@ func (d *DB) GetAddressLinkCollisions(ctx context.Context) ([]*AddressLinkCollis
 	return result, nil
 }
 
-// RevokeEthAddressLink revokes a link between an ETH address and a DID
-// Only the DID owner can revoke their own links
+// RevokeEthAddressLink is the owner's own unlink of an active link between an ETH address
+// and their DID. It records revoked_by = 'user', so the same DID may link the address again
+// later. An already-revoked link is left untouched (and reported as not found): otherwise
+// unlinking an admin-revoked link would re-label it as a self-unlink and let the owner
+// re-link around the revocation.
 func (d *DB) RevokeEthAddressLink(ctx context.Context, did, ethAddress string) error {
 	query := `UPDATE eth_address_links
-	          SET revoked = true, revoked_at = CURRENT_TIMESTAMP
-	          WHERE did = $1 AND eth_address = $2`
+	          SET revoked = true, revoked_at = CURRENT_TIMESTAMP, revoked_by = 'user'
+	          WHERE did = $1 AND eth_address = $2 AND revoked = false`
 
 	result, err := d.conn.ExecContext(ctx, query, did, ethAddress)
 	if err != nil {
