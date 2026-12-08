@@ -33,17 +33,44 @@ func (s *Store) Close() error {
 
 // Chain Stats oeprations
 
+// exactCountThreshold is the estimated size above which countRows returns the
+// planner estimate instead of an exact COUNT(*), which scans the whole table.
+const exactCountThreshold = 1_000_000
+
+// countRows returns the row count of table: exact below exactCountThreshold,
+// otherwise the planner estimate (reltuples of the table, or the sum over its
+// leaf partitions, kept current by autovacuum). A table never analyzed (for
+// example right after a restore) has no estimate and is counted exactly until
+// autovacuum analyzes it.
+func (s *Store) countRows(ctx context.Context, table string) (int64, error) {
+	var estimate sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT SUM(c.reltuples::float8)::bigint FROM pg_class c
+		WHERE c.relkind = 'r' AND c.reltuples >= 0
+		  AND (c.oid = $1::regclass
+		       OR c.oid IN (SELECT relid FROM pg_partition_tree($1::regclass) WHERE isleaf))`, table).Scan(&estimate); err != nil {
+		return 0, err
+	}
+	if estimate.Valid && estimate.Int64 >= exactCountThreshold {
+		return estimate.Int64, nil
+	}
+	var count int64
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count)
+	return count, err
+}
+
 func (s *Store) GetChainStats(ctx context.Context) (*ChainStats, error) {
 	var stats ChainStats
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM blocks").Scan(&stats.TotalBlocks)
+	var err error
+	stats.TotalBlocks, err = s.countRows(ctx, "blocks")
 	if err != nil {
 		return nil, err
 	}
-	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM transactions").Scan(&stats.TotalTransactions)
+	stats.TotalTransactions, err = s.countRows(ctx, "transactions")
 	if err != nil {
 		return nil, err
 	}
-	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM address_stats").Scan(&stats.TotalAddresses)
+	stats.TotalAddresses, err = s.countRows(ctx, "address_stats")
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +82,7 @@ func (s *Store) GetChainStats(ctx context.Context) (*ChainStats, error) {
 	_ = s.db.QueryRowContext(ctx, `
 		SELECT AVG(diff) FROM (
 			SELECT timestamp - LAG(timestamp) OVER (ORDER BY number) AS diff
-			FROM blocks ORDER BY number DESC LIMIT 100
+			FROM (SELECT number, timestamp FROM blocks ORDER BY number DESC LIMIT 101) recent
 		) sub WHERE diff IS NOT NULL AND diff > 0`).Scan(&avgBlockTime)
 	if avgBlockTime.Valid {
 		stats.AvgBlockTime = avgBlockTime.Float64
@@ -335,7 +362,7 @@ func (s *Store) GetTransactionsByAddress(ctx context.Context, address string, li
 				t.tx_type, t.input_data, t.status, t.error, t.revert_reason, t.created_at
 			FROM transactions t
 			JOIN blocks b ON t.block_number = b.number
-			WHERE (LOWER(t.from_address) = $1 OR LOWER(t.to_address) = $1) AND (t.block_number, t.tx_index) < ($2, $3)
+			WHERE (t.from_address = $1 OR t.to_address = $1) AND (t.block_number, t.tx_index) < ($2, $3)
 			ORDER BY t.block_number DESC, t.tx_index DESC LIMIT $4`, address, bound.Block, bound.Index, limit+1)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
@@ -344,7 +371,7 @@ func (s *Store) GetTransactionsByAddress(ctx context.Context, address string, li
 				t.tx_type, t.input_data, t.status, t.error, t.revert_reason, t.created_at
 			FROM transactions t
 			JOIN blocks b ON t.block_number = b.number
-			WHERE LOWER(t.from_address) = $1 OR LOWER(t.to_address) = $1
+			WHERE t.from_address = $1 OR t.to_address = $1
 			ORDER BY t.block_number DESC, t.tx_index DESC LIMIT $2`, address, limit+1)
 	}
 	if err != nil {
@@ -399,7 +426,7 @@ func (s *Store) GetAddressStats(ctx context.Context, address string) (*AddressSt
 	var stats AddressStats
 	err := s.db.QueryRowContext(ctx, `
 		SELECT address, tx_count, internal_tx_count, token_transfer_count, first_seen, last_seen, is_contract, updated_at
-		FROM address_stats WHERE LOWER(address) = $1`, address).Scan(
+		FROM address_stats WHERE address = $1`, address).Scan(
 		&stats.Address, &stats.TxCount, &stats.InternalTxCount, &stats.TokenTransferCount, &stats.FirstSeen, &stats.LastSeen, &stats.IsContract, &stats.UpdatedAt)
 	if err == sql.ErrNoRows {
 		// Return empty stats if not found
@@ -416,13 +443,13 @@ func (s *Store) GetAddressTransactionCountFiltered(ctx context.Context, address 
 	if !isFilterActive(filter) {
 		var count int
 		err := s.db.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM transactions t WHERE LOWER(t.from_address) = $1 OR LOWER(t.to_address) = $1",
+			"SELECT COUNT(*) FROM transactions t WHERE t.from_address = $1 OR t.to_address = $1",
 			address).Scan(&count)
 		return count, err
 	}
 	visClause, visArgs, nextArg := visibilityWhereClause(filter, 1)
 	query := fmt.Sprintf(
-		"SELECT COUNT(*) FROM transactions t WHERE (LOWER(t.from_address) = $%d OR LOWER(t.to_address) = $%d)%s",
+		"SELECT COUNT(*) FROM transactions t WHERE (t.from_address = $%d OR t.to_address = $%d)%s",
 		nextArg, nextArg, visClause)
 	args := append(visArgs, address)
 	var count int
@@ -634,6 +661,10 @@ func isFilterActive(filter *VisibilityFilter) bool {
 }
 
 // visibilityWhereClause builds the SQL WHERE clause for visibility filtering.
+// The allowlist compares address columns without LOWER() so the btree indexes
+// apply: the indexer stores addresses lowercase (ops-indexer migration 005),
+// and the filter addresses are lowercased here. A row stored in another case
+// is hidden, never shown.
 // Returns the clause fragment and args starting from argIdx.
 // If filter is nil or inactive, returns empty string and no args.
 func visibilityWhereClause(filter *VisibilityFilter, argIdx int) (string, []any, int) {
@@ -642,10 +673,11 @@ func visibilityWhereClause(filter *VisibilityFilter, argIdx int) (string, []any,
 	}
 
 	if filter.AllPrivate {
+		visible := normalizeAddrs(filter.VisibleAddresses)
 		// Allowlist mode: only show transactions where at least one participant is visible.
 		// If VisibleAddresses is empty and no VisibleTxHashes, no transactions are shown
 		// (fully private network with no viewer access). This is correct — fail closed.
-		if len(filter.VisibleAddresses) == 0 && len(filter.VisibleTxHashes) == 0 {
+		if len(visible) == 0 && len(filter.VisibleTxHashes) == 0 {
 			return " AND FALSE", nil, argIdx
 		}
 
@@ -653,11 +685,11 @@ func visibilityWhereClause(filter *VisibilityFilter, argIdx int) (string, []any,
 		var parts []string
 		var args []any
 
-		if len(filter.VisibleAddresses) > 0 {
+		if len(visible) > 0 {
 			parts = append(parts, fmt.Sprintf(
-				"LOWER(t.from_address) = ANY($%d) OR LOWER(COALESCE(t.to_address, '')) = ANY($%d)",
+				"t.from_address = ANY($%d) OR t.to_address = ANY($%d)",
 				argIdx, argIdx))
-			args = append(args, filter.VisibleAddresses)
+			args = append(args, visible)
 			argIdx++
 		}
 
@@ -671,12 +703,13 @@ func visibilityWhereClause(filter *VisibilityFilter, argIdx int) (string, []any,
 		return clause, args, argIdx
 	}
 
-	// Blocklist mode (legacy): exclude txs where both sides are hidden.
+	// Blocklist mode (legacy): exclude txs where both sides are hidden. LOWER()
+	// stays here: a mixed-case row must still be excluded (fail closed).
 	clause := fmt.Sprintf(` AND NOT (
 		(t.to_address IS NULL AND LOWER(t.from_address) = ANY($%d))
 		OR (LOWER(t.from_address) = ANY($%d) AND LOWER(t.to_address) = ANY($%d))
 	)`, argIdx, argIdx, argIdx)
-	return clause, []any{filter.HiddenAddresses}, argIdx + 1
+	return clause, []any{normalizeAddrs(filter.HiddenAddresses)}, argIdx + 1
 }
 
 // GetTransactionsFiltered returns transactions with visibility filtering applied at SQL level.
