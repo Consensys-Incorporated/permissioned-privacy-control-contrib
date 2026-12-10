@@ -33,44 +33,17 @@ func (s *Store) Close() error {
 
 // Chain Stats oeprations
 
-// exactCountThreshold is the estimated size above which countRows returns the
-// planner estimate instead of an exact COUNT(*), which scans the whole table.
-const exactCountThreshold = 1_000_000
-
-// countRows returns the row count of table: exact below exactCountThreshold,
-// otherwise the planner estimate (reltuples of the table, or the sum over its
-// leaf partitions, kept current by autovacuum). A table never analyzed (for
-// example right after a restore) has no estimate and is counted exactly until
-// autovacuum analyzes it.
-func (s *Store) countRows(ctx context.Context, table string) (int64, error) {
-	var estimate sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `
-		SELECT SUM(c.reltuples::float8)::bigint FROM pg_class c
-		WHERE c.relkind = 'r' AND c.reltuples >= 0
-		  AND (c.oid = $1::regclass
-		       OR c.oid IN (SELECT relid FROM pg_partition_tree($1::regclass) WHERE isleaf))`, table).Scan(&estimate); err != nil {
-		return 0, err
-	}
-	if estimate.Valid && estimate.Int64 >= exactCountThreshold {
-		return estimate.Int64, nil
-	}
-	var count int64
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count)
-	return count, err
-}
-
 func (s *Store) GetChainStats(ctx context.Context) (*ChainStats, error) {
 	var stats ChainStats
-	var err error
-	stats.TotalBlocks, err = s.countRows(ctx, "blocks")
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM blocks").Scan(&stats.TotalBlocks)
 	if err != nil {
 		return nil, err
 	}
-	stats.TotalTransactions, err = s.countRows(ctx, "transactions")
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM transactions").Scan(&stats.TotalTransactions)
 	if err != nil {
 		return nil, err
 	}
-	stats.TotalAddresses, err = s.countRows(ctx, "address_stats")
+	err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM address_stats").Scan(&stats.TotalAddresses)
 	if err != nil {
 		return nil, err
 	}

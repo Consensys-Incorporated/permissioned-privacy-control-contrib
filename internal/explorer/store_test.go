@@ -444,9 +444,8 @@ func assertCategories(t *testing.T, label string, got, want []string) {
 	}
 }
 
-// TestGetChainStats guards the explorer home-page stats on large chains: the
-// average block time reads only the latest blocks, and the transaction and
-// block totals switch to the planner estimate above exactCountThreshold.
+// TestGetChainStats guards the explorer home-page stats: the average block
+// time reads only the latest blocks.
 func TestGetChainStats(t *testing.T) {
 	dbURL, cleanup := setupTestContainer(t)
 	defer cleanup()
@@ -493,40 +492,4 @@ func TestGetChainStats(t *testing.T) {
 		}
 	})
 
-	t.Run("planner estimate above threshold", func(t *testing.T) {
-		if _, err := sqlDB.ExecContext(ctx,
-			`UPDATE pg_class SET reltuples = 2000000 WHERE relname = 'transactions'`); err != nil {
-			t.Fatalf("set reltuples: %v", err)
-		}
-		stats, err := store.GetChainStats(ctx)
-		if err != nil {
-			t.Fatalf("GetChainStats: %v", err)
-		}
-		if stats.TotalTransactions != 2000000 {
-			t.Errorf("TotalTransactions = %d, want the 2000000 estimate", stats.TotalTransactions)
-		}
-		if stats.TotalBlocks != 151 {
-			t.Errorf("TotalBlocks = %d, want exact 151 below the threshold", stats.TotalBlocks)
-		}
-	})
-
-	t.Run("partitioned table sums leaf partitions once", func(t *testing.T) {
-		if _, err := sqlDB.ExecContext(ctx, `
-			CREATE TABLE part_rows (n BIGINT) PARTITION BY RANGE (n);
-			CREATE TABLE part_rows_a PARTITION OF part_rows FOR VALUES FROM (0) TO (10);
-			CREATE TABLE part_rows_b PARTITION OF part_rows FOR VALUES FROM (10) TO (20);
-			INSERT INTO part_rows SELECT generate_series(0, 19);
-			ANALYZE part_rows;
-			UPDATE pg_class SET reltuples = 600000 WHERE relname IN ('part_rows_a', 'part_rows_b');
-			UPDATE pg_class SET reltuples = 1200000 WHERE relname = 'part_rows'`); err != nil {
-			t.Fatalf("set up partitioned table: %v", err)
-		}
-		got, err := store.countRows(ctx, "part_rows")
-		if err != nil {
-			t.Fatalf("countRows: %v", err)
-		}
-		if got != 1200000 {
-			t.Errorf("countRows = %d, want 1200000 (leaves only, parent not added)", got)
-		}
-	})
 }
